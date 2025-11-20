@@ -1,8 +1,7 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Modal } from '../../components/Modal';
 import { Button } from '../../components/Button';
-import type { LatLng, Map, Polygon, Polyline, CircleMarker } from 'leaflet';
-import { LeafIcon, TrashIcon } from '../../components/icons';
+import { LeafIcon, TrashIcon, CrosshairIcon } from '../../components/icons';
 
 interface MapSelectionModalProps {
     isOpen: boolean;
@@ -11,187 +10,200 @@ interface MapSelectionModalProps {
     initialArea?: { lat: number; lng: number }[] | null;
 }
 
-// Declare Leaflet to satisfy TypeScript since it is loaded from a CDN
-declare const L: any;
+// Declare MapLibre
+declare const maplibregl: any;
 
-// Polyfill for L.GeometryUtil.geodesicArea to fix runtime error.
-// This function is part of the leaflet-geometryutil plugin, which is not included by default.
-if (typeof L !== 'undefined' && L && !L.GeometryUtil) {
-    L.GeometryUtil = {
-        geodesicArea: function (latlngs: { lat: number; lng: number }[]): number {
-            const R = 6378137; // Earth's radius in meters
-            const d2r = Math.PI / 180;
-            let area = 0.0;
-            const n = latlngs.length;
+const LAKKAVARAM_COORDS: [number, number] = [81.53, 16.855]; // [Lng, Lat]
 
-            if (n > 2) {
-                for (let i = 0; i < n; i++) {
-                    const p1 = latlngs[i];
-                    const p2 = latlngs[(i + 1) % n];
-                    area += ((p2.lng - p1.lng) * d2r) * (2 + Math.sin(p1.lat * d2r) + Math.sin(p2.lat * d2r));
-                }
-                area = area * R * R / 2.0;
-            }
-            return Math.abs(area);
-        },
-    };
-}
+// Satellite Style (Esri World Imagery)
+const SATELLITE_STYLE = {
+    version: 8,
+    sources: {
+        'esri-satellite': {
+            type: 'raster',
+            tiles: [
+                'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
+            ],
+            tileSize: 256,
+            attribution: '&copy; Esri'
+        }
+    },
+    layers: [
+        {
+            id: 'esri-satellite-layer',
+            type: 'raster',
+            source: 'esri-satellite',
+            minzoom: 0,
+            maxzoom: 20
+        }
+    ]
+};
 
+// Helper to calculate Polygon Area (Spherical)
+const calculateAcres = (coords: { lat: number; lng: number }[]) => {
+    if (coords.length < 3) return 0;
+    const earthRadius = 6378137; // meters
+    let area = 0;
 
-const LAKKAVARAM_COORDS: [number, number] = [16.855, 81.53];
+    for (let i = 0; i < coords.length; i++) {
+        const j = (i + 1) % coords.length;
+        const p1 = coords[i];
+        const p2 = coords[j];
+        const lat1 = p1.lat * Math.PI / 180;
+        const lat2 = p2.lat * Math.PI / 180;
+        const lng1 = p1.lng * Math.PI / 180;
+        const lng2 = p2.lng * Math.PI / 180;
+        area += (lng2 - lng1) * (2 + Math.sin(lat1) + Math.sin(lat2));
+    }
+    area = Math.abs(area * earthRadius * earthRadius / 2);
+    return area / 4046.86; // Convert sq meters to acres
+};
 
 export const MapSelectionModal: React.FC<MapSelectionModalProps> = ({ isOpen, onClose, onSave, initialArea }) => {
-    const mapRef = useRef<Map | null>(null);
+    const mapContainer = useRef<HTMLDivElement>(null);
+    const map = useRef<any>(null);
     const [points, setPoints] = useState<{ lat: number; lng: number }[]>([]);
     const [calculatedAcres, setCalculatedAcres] = useState<number | null>(null);
-    const geoWatchIdRef = useRef<number | null>(null);
-    const layersRef = useRef<{
-        markers: CircleMarker[],
-        line: Polyline | null,
-        polygon: Polygon | null
-    }>({ markers: [], line: null, polygon: null });
+    const [isMapLoaded, setIsMapLoaded] = useState(false);
 
-    const clearDrawing = useCallback(() => {
-        if(mapRef.current) {
-            // Fix: Refactored to directly access and remove layers, resolving a TypeScript error
-            // where the layer type was not correctly inferred within the Object.values loop.
-            layersRef.current.markers.forEach(marker => marker.remove());
-            if (layersRef.current.line) {
-                layersRef.current.line.remove();
-            }
-            if (layersRef.current.polygon) {
-                layersRef.current.polygon.remove();
-            }
-        }
-        layersRef.current = { markers: [], line: null, polygon: null };
-        setPoints([]);
-        setCalculatedAcres(null);
-    }, []);
+    // Initialize Map
+    useEffect(() => {
+        if (!isOpen || map.current || !mapContainer.current) return;
 
-    const updateDrawing = useCallback(() => {
-        const map = mapRef.current;
-        if (!map) return;
-        
-        // Clear previous layers
-        layersRef.current.markers.forEach(m => m.remove());
-        layersRef.current.line?.remove();
-        layersRef.current.polygon?.remove();
-        layersRef.current.markers = [];
-        
-        if (points.length === 0) {
-            setCalculatedAcres(null);
-            return;
-        };
+        const initialCenter = initialArea && initialArea.length > 0 
+            ? [initialArea[0].lng, initialArea[0].lat] 
+            : LAKKAVARAM_COORDS;
 
-        const latLngs = points.map(p => L.latLng(p.lat, p.lng));
-
-        // Draw markers
-        latLngs.forEach(latLng => {
-            const marker = L.circleMarker(latLng, {
-                radius: 6,
-                color: '#ffffff',
-                weight: 2,
-                fillColor: '#16a34a',
-                fillOpacity: 1
-            }).addTo(map);
-            layersRef.current.markers.push(marker);
+        map.current = new maplibregl.Map({
+            container: mapContainer.current,
+            style: SATELLITE_STYLE,
+            center: initialCenter,
+            zoom: 16,
+            attributionControl: false
         });
 
-        // Draw line
-        layersRef.current.line = L.polyline(latLngs, { color: '#16a34a', weight: 3, dashArray: '5, 5' }).addTo(map);
+        map.current.addControl(new maplibregl.NavigationControl(), 'top-right');
 
-        // Draw polygon and calculate area if enough points
+        const geolocate = new maplibregl.GeolocateControl({
+            positionOptions: { enableHighAccuracy: true },
+            trackUserLocation: true,
+            showUserLocation: true
+        });
+        map.current.addControl(geolocate, 'top-right');
+
+        map.current.on('load', () => {
+            setIsMapLoaded(true);
+            
+            map.current.addSource('draw-source', {
+                type: 'geojson',
+                data: {
+                    type: 'FeatureCollection',
+                    features: []
+                }
+            });
+
+            // Polygon Fill (Yellow)
+            map.current.addLayer({
+                id: 'polygon-fill',
+                type: 'fill',
+                source: 'draw-source',
+                filter: ['==', '$type', 'Polygon'],
+                paint: { 'fill-color': '#f59e0b', 'fill-opacity': 0.3 }
+            });
+
+            // Polygon Outline (Yellow)
+            map.current.addLayer({
+                id: 'polygon-outline',
+                type: 'line',
+                source: 'draw-source',
+                filter: ['==', '$type', 'Polygon'],
+                paint: { 'line-color': '#fbbf24', 'line-width': 2, 'line-dasharray': [2, 1] }
+            });
+
+            // Points (Vertices)
+            map.current.addLayer({
+                id: 'points',
+                type: 'circle',
+                source: 'draw-source',
+                filter: ['==', '$type', 'Point'],
+                paint: {
+                    'circle-radius': 6,
+                    'circle-color': '#ffffff',
+                    'circle-stroke-color': '#f59e0b',
+                    'circle-stroke-width': 2
+                }
+            });
+
+            // Load initial points if editing
+            if (initialArea && initialArea.length > 0) {
+                setPoints(initialArea);
+                // Fit bounds
+                const bounds = new maplibregl.LngLatBounds();
+                initialArea.forEach(p => bounds.extend([p.lng, p.lat]));
+                map.current.fitBounds(bounds, { padding: 50 });
+            } else {
+                // Auto-locate if new
+                geolocate.trigger();
+            }
+        });
+
+        // Click to add points
+        map.current.on('click', (e: any) => {
+            const { lng, lat } = e.lngLat;
+            setPoints(prev => [...prev, { lat, lng }]);
+        });
+
+        // Resize map when modal opens
+        setTimeout(() => {
+            map.current.resize();
+        }, 200);
+
+        return () => {
+            if (map.current) {
+                map.current.remove();
+                map.current = null;
+            }
+            setIsMapLoaded(false);
+        };
+    }, [isOpen]);
+
+    // Update Map Source when Points Change
+    useEffect(() => {
+        if (!map.current || !isMapLoaded) return;
+
+        const features: any[] = points.map(p => ({
+            type: 'Feature',
+            geometry: { type: 'Point', coordinates: [p.lng, p.lat] }
+        }));
+
         if (points.length >= 3) {
-            layersRef.current.polygon = L.polygon(latLngs, { color: '#16a34a' }).addTo(map);
-            const areaInSqMeters = L.GeometryUtil.geodesicArea(latLngs);
-            const areaInAcres = areaInSqMeters / 4046.86;
-            setCalculatedAcres(areaInAcres);
+            const coords = points.map(p => [p.lng, p.lat]);
+            coords.push(coords[0]); // Close loop
+            features.push({
+                type: 'Feature',
+                geometry: { type: 'Polygon', coordinates: [coords] }
+            });
+            setCalculatedAcres(calculateAcres(points));
         } else {
             setCalculatedAcres(null);
         }
-    }, [points]);
 
-    useEffect(() => {
-        updateDrawing();
-    }, [points, updateDrawing]);
-    
-    const mapContainerCallback = useCallback((node: HTMLDivElement | null) => {
-        if (node === null) { // Unmounting: clean up
-            if (mapRef.current) {
-                mapRef.current.remove();
-                mapRef.current = null;
-            }
-            if (geoWatchIdRef.current !== null) {
-                navigator.geolocation.clearWatch(geoWatchIdRef.current);
-                geoWatchIdRef.current = null;
-            }
-            return;
-        }
-
-        if (node && mapRef.current === null) { // Mounting: initialize
-            const map = L.map(node).setView(LAKKAVARAM_COORDS, 14);
-            mapRef.current = map;
-            
-            L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
-                attribution: 'Tiles &copy; Esri'
-            }).addTo(map);
-
-            map.on('click', (e: { latlng: LatLng }) => {
-                setPoints(prev => [...prev, e.latlng]);
+        const source = map.current.getSource('draw-source');
+        if (source) {
+            source.setData({
+                type: 'FeatureCollection',
+                features: features
             });
-
-            if (initialArea) {
-                setPoints(initialArea);
-            }
-    
-            let userLocationMarker: any = null;
-            geoWatchIdRef.current = navigator.geolocation.watchPosition(
-                (position) => {
-                    const { latitude, longitude } = position.coords;
-                    const userLatLng: [number, number] = [latitude, longitude];
-                    if (userLocationMarker) {
-                        userLocationMarker.setLatLng(userLatLng);
-                    } else {
-                        const userIcon = L.divIcon({
-                            html: `<div class="w-4 h-4 rounded-full bg-blue-500 ring-4 ring-white/50 animate-pulse-blue"></div>`,
-                            className: '',
-                            iconSize: [16, 16],
-                        });
-                        userLocationMarker = L.marker(userLatLng, { icon: userIcon }).addTo(map);
-                        if (!initialArea) {
-                            map.setView(userLatLng, 16);
-                        }
-                    }
-                },
-                (error) => {
-                    console.error("Geolocation error:", error);
-                    if (!initialArea) map.setView(LAKKAVARAM_COORDS, 14);
-                },
-                { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
-            );
-    
-            setTimeout(() => map.invalidateSize(), 100);
         }
-    }, [isOpen, initialArea]);
+    }, [points, isMapLoaded]);
 
-    useEffect(() => {
-        if (!isOpen) {
-            clearDrawing();
-        } else {
-            if(initialArea) {
-                setPoints(initialArea);
-            } else {
-                setPoints([]);
-            }
-            // Invalidate map size when modal opens
-             if(mapRef.current) {
-                setTimeout(() => mapRef.current!.invalidateSize(), 100);
-            }
-        }
-    }, [isOpen, initialArea, clearDrawing]);
-    
-    const handleSave = () => {
-        if (points && calculatedAcres !== null && points.length >= 3) {
+    const handleClear = () => {
+        setPoints([]);
+        setCalculatedAcres(null);
+    };
+
+    const handleConfirm = () => {
+        if (points.length >= 3 && calculatedAcres) {
             onSave(points, calculatedAcres);
         }
     };
@@ -204,31 +216,34 @@ export const MapSelectionModal: React.FC<MapSelectionModalProps> = ({ isOpen, on
             wrapperClassName="z-[60]"
             footer={
                 <div className="w-full flex justify-between items-center">
-                    <div className="text-lg font-bold text-primary">
+                     <div className="text-lg font-bold text-textPrimary">
                         {calculatedAcres !== null ? (
-                            <div className="flex items-center space-x-2 animate-fade-in">
+                            <div className="flex items-center space-x-2 animate-fade-in text-accent">
                                 <LeafIcon className="w-6 h-6" />
                                 <span>{calculatedAcres.toFixed(2)} Acres</span>
                             </div>
                         ) : (
-                            <div className="text-sm text-gray-500">Click on map to add points</div>
+                            <div className="text-sm text-gray-500">Click map to add points</div>
                         )}
                     </div>
-                    <Button onClick={handleSave} disabled={points.length < 3}>
+                    <Button onClick={handleConfirm} disabled={points.length < 3} variant="primary" className="bg-accent hover:bg-amber-600 text-white border-none">
                         Confirm Area
                     </Button>
                 </div>
             }
         >
-            <div className="space-y-4">
-                 <div className="p-2 bg-blue-50 border-l-4 border-blue-400 text-blue-800 text-sm flex justify-between items-center">
-                    <p>Click on the map to add points and form a boundary. At least 3 points are needed.</p>
-                     <Button variant="danger" size="sm" onClick={clearDrawing} leftIcon={<TrashIcon className="w-4 h-4"/>}>
+             <div className="space-y-4">
+                 <div className="p-3 bg-amber-50 border-l-4 border-amber-400 text-amber-800 text-sm flex justify-between items-center rounded-r">
+                    <p>Tap boundaries. Need 3+ points.</p>
+                     <Button variant="danger" size="sm" onClick={handleClear} leftIcon={<TrashIcon className="w-4 h-4"/>}>
                         Clear
                     </Button>
                 </div>
-                <div className="relative z-0">
-                    <div ref={mapContainerCallback} style={{ height: '400px' }} className="rounded-lg cursor-crosshair"></div>
+                <div className="relative h-[400px] w-full rounded-xl overflow-hidden border border-slate-200 shadow-inner bg-slate-100">
+                    <div ref={mapContainer} className="absolute inset-0" />
+                    <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none opacity-50">
+                        <CrosshairIcon className="w-6 h-6 text-white drop-shadow-md"/>
+                    </div>
                 </div>
             </div>
         </Modal>

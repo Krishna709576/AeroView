@@ -1,76 +1,111 @@
-
-import React, { useEffect, useRef, useCallback } from 'react';
-import type { Map, LatLngTuple } from 'leaflet';
+import React, { useEffect, useRef } from 'react';
 import { BookingStatus } from '../../types';
-import type { Booking } from '../../types';
 
 interface BookingMapDisplayProps {
     mapArea: { lat: number; lng: number }[];
     status: BookingStatus;
 }
 
-// Declare Leaflet to satisfy TypeScript
-declare const L: any;
+// Declare MapLibre
+declare const maplibregl: any;
+
+const SATELLITE_STYLE = {
+    version: 8,
+    sources: {
+        'esri-satellite': {
+            type: 'raster',
+            tiles: [
+                'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
+            ],
+            tileSize: 256,
+            attribution: ''
+        }
+    },
+    layers: [
+        {
+            id: 'esri-satellite-layer',
+            type: 'raster',
+            source: 'esri-satellite',
+            minzoom: 0,
+            maxzoom: 20
+        }
+    ]
+};
 
 export const BookingMapDisplay: React.FC<BookingMapDisplayProps> = ({ mapArea, status }) => {
-    const mapRef = useRef<Map | null>(null);
-    const polygonRef = useRef<any>(null);
+    const mapContainer = useRef<HTMLDivElement>(null);
+    const map = useRef<any>(null);
 
-    const mapContainerRef = useCallback((node: HTMLDivElement | null) => {
-        if (node === null) { // Unmounting: clean up
-            if (mapRef.current) {
-                mapRef.current.remove();
-                mapRef.current = null;
-            }
-            return;
-        }
-
-        if (node && mapRef.current === null) { // Mounting: initialize
-            const map = L.map(node, {
-                zoomControl: false, scrollWheelZoom: false, dragging: false,
-                touchZoom: false, doubleClickZoom: false,
-            });
-            L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
-                attribution: 'Tiles &copy; Esri'
-            }).addTo(map);
-            mapRef.current = map;
-        }
-    }, []);
-
-    // Effect for drawing/updating the polygon when mapArea changes.
     useEffect(() => {
-        const map = mapRef.current;
-        if (map && mapArea) {
-            const timer = setTimeout(() => {
-                if (polygonRef.current) {
-                    polygonRef.current.remove();
+        if (map.current || !mapContainer.current || !mapArea || mapArea.length === 0) return;
+
+        const centerLng = mapArea.reduce((sum, p) => sum + p.lng, 0) / mapArea.length;
+        const centerLat = mapArea.reduce((sum, p) => sum + p.lat, 0) / mapArea.length;
+
+        map.current = new maplibregl.Map({
+            container: mapContainer.current,
+            style: SATELLITE_STYLE,
+            center: [centerLng, centerLat],
+            zoom: 15,
+            interactive: false, // Static display
+            attributionControl: false
+        });
+
+        map.current.on('load', () => {
+            const coords = mapArea.map(p => [p.lng, p.lat]);
+            coords.push(coords[0]); // Close loop
+
+            map.current.addSource('farm', {
+                type: 'geojson',
+                data: {
+                    type: 'Feature',
+                    geometry: { type: 'Polygon', coordinates: [coords] }
                 }
-                const latLngs: LatLngTuple[] = mapArea.map(p => [p.lat, p.lng]);
-                
-                const isCompleted = status === BookingStatus.Completed;
-                const polygonOptions = {
-                    color: '#f59e0b', // amber-500
-                    weight: 3,
-                    fillColor: '#f59e0b',
-                    fillOpacity: isCompleted ? 0.4 : 0.3,
-                };
+            });
 
-                const polygon = L.polygon(latLngs, polygonOptions).addTo(map);
-                polygonRef.current = polygon;
+            // Yellow/Amber Fill
+            map.current.addLayer({
+                id: 'farm-fill',
+                type: 'fill',
+                source: 'farm',
+                paint: {
+                    'fill-color': '#f59e0b',
+                    'fill-opacity': status === BookingStatus.Completed ? 0.5 : 0.3
+                }
+            });
 
-                map.fitBounds(polygon.getBounds(), { padding: [20, 20] });
-                map.invalidateSize();
-            }, 150);
+            // Yellow Outline
+            map.current.addLayer({
+                id: 'farm-outline',
+                type: 'line',
+                source: 'farm',
+                paint: {
+                    'line-color': '#fbbf24',
+                    'line-width': 3
+                }
+            });
 
-            return () => clearTimeout(timer);
-        }
+            // Fit bounds
+            const bounds = new maplibregl.LngLatBounds();
+            coords.forEach((c: any) => bounds.extend(c));
+            map.current.fitBounds(bounds, { padding: 40, animate: false });
+        });
+
+        // Resize triggers
+        setTimeout(() => map.current?.resize(), 200);
+
+        return () => {
+             if(map.current) {
+                 map.current.remove();
+                 map.current = null;
+             }
+        };
     }, [mapArea, status]);
-
 
     return (
         <div>
             <h4 className="text-md font-semibold text-textPrimary mb-2">Selected Farm Area</h4>
-            <div ref={mapContainerRef} style={{ height: '200px' }} className="rounded-lg z-0"></div>
+            <div ref={mapContainer} className="h-48 w-full rounded-xl overflow-hidden border border-slate-200 shadow-sm bg-slate-100 relative" />
         </div>
     );
 };

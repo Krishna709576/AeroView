@@ -1,667 +1,344 @@
-
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { DroneIcon, TractorIcon, WarehouseIcon, ClockIcon, BatteryIcon, RouteIcon, CheckIcon } from '../../components/icons';
-import type { Map, LatLngTuple, LatLng, Marker, FeatureGroup, TileLayer, Polyline } from 'leaflet';
-import { useLocalization } from '../../i18n/LanguageProvider';
-import { BookingStatus, Booking } from '../../types';
+import React, { useEffect, useRef, useState } from 'react';
+import { Booking, BookingStatus } from '../../types';
 import { useAppData } from '../../hooks/useAppData';
+import { BatteryIcon, ClockIcon, RouteIcon, CheckIcon } from '../../components/icons';
+import { useLocalization } from '../../i18n/LanguageProvider';
 import { EnrouteTimeline } from './EnrouteTimeline';
 
-// Declare Leaflet to satisfy TypeScript
-declare const L: any;
+declare const maplibregl: any;
 
-// Simulation constants
-const PREPARATION_DURATION_MS = 4000; // 4 seconds
-const SIMULATION_DURATION_MS = 45000; // 45 seconds for a detailed route simulation
-const SPRAYING_SPEED_MS_PER_METER = 100; // Adjust for spray speed
-const LAKKAVARAM_COORDS: LatLngTuple = [16.855, 81.53];
-const PROVIDER_START_LATLNG: LatLngTuple = [16.95, 81.58]; // A bit north-east
-const DEFAULT_FARM_LATLNG: LatLngTuple = LAKKAVARAM_COORDS;
+// --- Configuration ---
+const WS_URL = 'ws://localhost:8080';
+const AUTH_TOKEN = 'aerospray-demo-token';
+const LAKKAVARAM_COORDS: [number, number] = [81.53, 16.855]; 
+const PROVIDER_START: [number, number] = [81.58, 16.95]; 
+
+// Free OSM Raster Style (for En-Route view)
+const OSM_STYLE = {
+    version: 8,
+    sources: {
+        osm: {
+            type: 'raster',
+            tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
+            tileSize: 256,
+            attribution: '&copy; OpenStreetMap Contributors',
+        },
+    },
+    layers: [
+        { id: 'osm', type: 'raster', source: 'osm', minzoom: 0, maxzoom: 19 },
+    ],
+};
+
+// Satellite Style (for In-Progress/Farm view)
+const SATELLITE_STYLE = {
+    version: 8,
+    sources: {
+        'esri-satellite': {
+            type: 'raster',
+            tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
+            tileSize: 256,
+            attribution: '&copy; Esri'
+        }
+    },
+    layers: [
+        { id: 'esri-satellite-layer', type: 'raster', source: 'esri-satellite', minzoom: 0, maxzoom: 20 }
+    ]
+};
 
 interface LiveTrackingMapProps {
     booking: Booking;
 }
-type EnroutePhase = 'preparing' | 'traveling' | 'arrived';
 
-const createIcon = (svg: string, size: [number, number], className: string = 'bg-white rounded-full shadow-lg p-1', children: string = '') => {
-    return L.divIcon({
-        html: `<div class="relative flex items-center justify-center w-full h-full">${svg}${children}</div>`,
-        className: className,
-        iconSize: size,
-        iconAnchor: [size[0] / 2, size[1] / 2],
-    });
-};
-
-const calculateBearing = (start: LatLng, end: LatLng): number => {
-    if (start.equals(end)) return 0;
-    const toRadians = (deg: number) => deg * Math.PI / 180;
-    const toDegrees = (rad: number) => rad * 180 / Math.PI;
-
-    const startLat = toRadians(start.lat);
-    const startLng = toRadians(start.lng);
-    const endLat = toRadians(end.lat);
-    const endLng = toRadians(end.lng);
-
-    const dLng = endLng - startLng;
-
-    const y = Math.sin(dLng) * Math.cos(endLat);
-    const x = Math.cos(startLat) * Math.sin(endLat) -
-              Math.sin(startLat) * Math.cos(endLat) * Math.cos(dLng);
-    
-    const brng = toDegrees(Math.atan2(y, x));
-    return (brng + 360) % 360;
-};
-
-// Generates a "Manhattan-like" path to simulate road networks instead of straight lines
-const generateSimulatedRoute = (start: LatLng, end: LatLng): LatLng[] => {
-    const points: LatLng[] = [start];
-    const latDir = end.lat > start.lat ? 1 : -1;
-    const lngDir = end.lng > start.lng ? 1 : -1;
-    
-    let curr = { lat: start.lat, lng: start.lng };
-    const steps = 15; // Increased steps for more road segments
-    const totalLatDiff = Math.abs(end.lat - start.lat);
-    const totalLngDiff = Math.abs(end.lng - start.lng);
-
-    // We want to zigzag a bit to mimic roads
-    for(let i=0; i<steps; i++) {
-         // Randomly choose to move along Lat or Lng to create "corners"
-         // Bias towards the larger remaining distance to ensure we converge
-         const latWeight = Math.abs(end.lat - curr.lat);
-         const lngWeight = Math.abs(end.lng - curr.lng);
-         const moveLat = Math.random() * (latWeight + lngWeight) < latWeight;
-
-         const stepSizeVar = 0.7 + Math.random() * 0.6; // Randomize segment length slightly
-
-         if (moveLat) {
-             const step = (totalLatDiff / steps) * stepSizeVar;
-             curr.lat += step * latDir;
-         } else {
-             const step = (totalLngDiff / steps) * stepSizeVar;
-             curr.lng += step * lngDir;
-         }
-         
-         // Clamp to prevent overshooting too much (though small overshoot is fine for roads)
-         if (latDir > 0 && curr.lat > end.lat) curr.lat = end.lat;
-         if (latDir < 0 && curr.lat < end.lat) curr.lat = end.lat;
-         if (lngDir > 0 && curr.lng > end.lng) curr.lng = end.lng;
-         if (lngDir < 0 && curr.lng < end.lng) curr.lng = end.lng;
-
-         points.push(L.latLng(curr.lat, curr.lng));
-    }
-    points.push(end);
-    return points;
-};
-
-
-const BatteryDisplay: React.FC<{ percentage: number }> = ({ percentage }) => {
-    const clampedPercentage = Math.max(0, Math.min(100, percentage));
-    const isLow = clampedPercentage <= 20;
-    const barColor = isLow ? 'bg-red-500' : 'bg-green-500';
-
-    return (
-        <div className="flex items-center space-x-1 sm:space-x-2">
-            <div className="relative">
-                <BatteryIcon className={`w-7 h-7 ${isLow ? 'text-red-500' : 'text-primary'}`} />
-                <div className="absolute top-[8px] left-[4px] w-[13px] h-[8px] bg-gray-200 rounded-sm overflow-hidden">
-                    <div className={`${barColor} h-full`} style={{ width: `${clampedPercentage}%` }}></div>
-                </div>
-            </div>
-            <div>
-                <p className="text-xs text-gray-600 uppercase font-semibold">Battery</p>
-                <p className="text-md font-bold text-textPrimary">{Math.round(clampedPercentage)}%</p>
-            </div>
-        </div>
-    );
-};
-
+const lerp = (start: number, end: number, t: number) => start + (end - start) * t;
 
 export const LiveTrackingMap: React.FC<LiveTrackingMapProps> = ({ booking }) => {
+    const mapContainer = useRef<HTMLDivElement>(null);
+    const map = useRef<any>(null);
+    const markerRef = useRef<any>(null);
+    const ws = useRef<WebSocket | null>(null);
     const { t } = useLocalization();
-    const { animationState, updateAnimationState, role, provider } = useAppData();
-    const { mapArea, status } = booking;
-    
-    const mapRef = useRef<Map | null>(null);
-    const droneMarkerRef = useRef<Marker | null>(null);
-    const farmerMarkerRef = useRef<Marker | null>(null);
-    const animationFrameId = useRef<number | null>(null);
-    const featureGroupRef = useRef<FeatureGroup | null>(null);
-    const animationStateRef = useRef({ lastUpdateTime: 0 });
-    const farmerLocationWatchId = useRef<number | null>(null);
-    const bearingRef = useRef<number>(0);
-    const latestAnimationState = useRef(animationState);
-    const userLocationRef = useRef<LatLng | null>(null);
-    
-    // Path Refs for dynamic updates
-    const remainingPathRef = useRef<Polyline | null>(null);
-    const traveledPathRef = useRef<Polyline | null>(null);
-    
-    // Tile Layer Refs
-    const streetLayerRef = useRef<TileLayer | null>(null);
-    const satelliteLayerRef = useRef<TileLayer | null>(null);
-    const labelsLayerRef = useRef<TileLayer | null>(null);
+    const { updateAnimationState } = useAppData();
+
+    const markerState = useRef({
+        last: { lat: 0, lng: 0, bearing: 0, ts: 0 },
+        next: { lat: 0, lng: 0, bearing: 0, ts: 0 },
+        animId: 0
+    });
 
     const [eta, setEta] = useState(0);
-    const [distance, setDistance] = useState(0);
-    const [progress, setProgress] = useState(0);
     const [battery, setBattery] = useState(100);
-    const [isMapReady, setIsMapReady] = useState(false);
-    const [isSpraying, setIsSpraying] = useState(false);
-    const [userLocation, setUserLocation] = useState<LatLng | null>(null);
-    const [enroutePhase, setEnroutePhase] = useState<EnroutePhase>('preparing');
-    const [isSprayAnimationComplete, setIsSprayAnimationComplete] = useState(false);
+    const [connectionStatus, setConnectionStatus] = useState<'connecting' | 'connected' | 'simulation'>('connecting');
+    const [enroutePhase, setEnroutePhase] = useState<'preparing' | 'traveling' | 'arrived'>('preparing');
 
+    // 1. Initialize MapLibre
     useEffect(() => {
-        userLocationRef.current = userLocation;
-    }, [userLocation]);
+        if (map.current || !mapContainer.current) return;
 
-    const memoizedMapArea = useMemo(() => JSON.stringify(mapArea), [mapArea]);
-    const memoizedDroneSpecs = useMemo(() => JSON.stringify(provider.droneSpecs), [provider.droneSpecs]);
-    
-    const isTrackingActive = [BookingStatus.EnRoute, BookingStatus.InProgress].includes(status);
-    const isEnroute = status === BookingStatus.EnRoute;
+        const farmCenter = booking.mapArea ? [booking.mapArea[0].lng, booking.mapArea[0].lat] : LAKKAVARAM_COORDS;
+        // Use Satellite for Farm/In-Progress, OSM for Road/En-Route
+        const initialStyle = booking.status === BookingStatus.InProgress ? SATELLITE_STYLE : OSM_STYLE;
 
-    useEffect(() => {
-        latestAnimationState.current = animationState;
-    }, [animationState]);
-    
-    // Map Initialization
-    const mapContainerRef = useCallback((node: HTMLDivElement | null) => {
-        if (node === null) {
-            if (mapRef.current) {
-                mapRef.current.remove();
-                mapRef.current = null;
-                featureGroupRef.current = null;
+        map.current = new maplibregl.Map({
+            container: mapContainer.current,
+            style: initialStyle,
+            center: farmCenter,
+            zoom: 13,
+            attributionControl: false
+        });
+
+        map.current.addControl(new maplibregl.NavigationControl(), 'top-right');
+
+        map.current.on('load', () => {
+            // Add Farm Polygon
+            if (booking.mapArea && booking.mapArea.length > 2) {
+                const coordinates = [booking.mapArea.map(p => [p.lng, p.lat])];
+                coordinates[0].push(coordinates[0][0]);
+
+                map.current.addSource('farm-area', {
+                    type: 'geojson',
+                    data: { type: 'Feature', geometry: { type: 'Polygon', coordinates } },
+                });
+
+                // Yellow/Amber fill as requested
+                map.current.addLayer({
+                    id: 'farm-fill',
+                    type: 'fill',
+                    source: 'farm-area',
+                    paint: { 'fill-color': '#f59e0b', 'fill-opacity': 0.3 },
+                });
+                map.current.addLayer({
+                    id: 'farm-line',
+                    type: 'line',
+                    source: 'farm-area',
+                    paint: { 'line-color': '#fbbf24', 'line-width': 2 },
+                });
+                
+                const el = document.createElement('div');
+                el.className = 'marker-pulse';
+                new maplibregl.Marker({ element: el }).setLngLat(farmCenter).addTo(map.current);
             }
-            return;
-        }
 
-        if (node && mapRef.current === null) {
-            // Initialize map
-            const map = L.map(node, { 
-                zoomControl: false,
-                attributionControl: false 
-            }).setView(DEFAULT_FARM_LATLNG, 13);
-            mapRef.current = map;
+            // Route Line (Blue)
+            map.current.addSource('route', {
+                type: 'geojson',
+                data: { type: 'Feature', geometry: { type: 'LineString', coordinates: [] } },
+            });
+
+            map.current.addLayer({
+                id: 'route-line',
+                type: 'line',
+                source: 'route',
+                layout: { 'line-join': 'round', 'line-cap': 'round' },
+                paint: { 'line-color': '#3b82f6', 'line-width': 6, 'line-opacity': 0.8 },
+            });
+
+            // Drone Marker
+            const droneEl = document.createElement('div');
+            droneEl.className = 'marker-drone';
+            droneEl.innerHTML = `
+                <div class="relative p-2 bg-white rounded-full shadow-lg border-2 border-blue-600 z-50">
+                    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 18h.01"/><path d="M7 3h10v1.35c0 .99-.81 1.8-1.8 1.8H8.8c-.99 0-1.8-.81-1.8-1.8V3z"/><path d="M12 6V4"/><path d="m18.33 11.67-2.16-1.12"/><path d="M12 12v-2"/><path d="m5.67 11.67 2.16-1.12"/><path d="M12 12h.01"/><path d="M12 12v6"/><path d="M17 18h-1.8c-.99 0-1.8-.81-1.8-1.8V12"/><path d="M7 18h1.8c.99 0 1.8-.81 1.8-1.8V12"/></svg>
+                </div>
+            `;
             
-            L.control.zoom({ position: 'bottomright' }).addTo(map);
-            
-            // 1. Street View Layer (CartoDB Voyager)
-            streetLayerRef.current = L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
-                attribution: '&copy; OpenStreetMap &copy; CARTO',
-                subdomains: 'abcd',
-                maxZoom: 20
-            });
-
-            // 2. Satellite View Layer
-            satelliteLayerRef.current = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
-                attribution: 'Tiles &copy; Esri'
-            });
-
-            // 3. Labels Layer
-            const labelsPane = map.createPane('labels');
-            if (labelsPane) {
-                labelsPane.style.zIndex = '650';
-                labelsPane.style.pointerEvents = 'none';
-            }
-            labelsLayerRef.current = L.tileLayer('https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png', {
-                attribution: '&copy; CARTO', pane: 'labels'
-            });
-    
-            featureGroupRef.current = L.featureGroup().addTo(map);
-
-            setTimeout(() => {
-                if (node.clientWidth > 0 && node.clientHeight > 0) {
-                    map.invalidateSize();
-                    setIsMapReady(true);
-                }
-            }, 150);
-        }
+            markerRef.current = new maplibregl.Marker({ element: droneEl })
+                .setLngLat(PROVIDER_START)
+                .addTo(map.current);
+                
+            markerState.current.last = { lat: PROVIDER_START[1], lng: PROVIDER_START[0], bearing: 0, ts: Date.now() };
+            markerState.current.next = { lat: PROVIDER_START[1], lng: PROVIDER_START[0], bearing: 0, ts: Date.now() };
+        });
+        
+        // Resize on mount to prevent gray screen
+        setTimeout(() => map.current?.resize(), 100);
+        
     }, []);
 
-    // Handle Dynamic Map Layer Switching
+    // 2. WebSocket & Logic
     useEffect(() => {
-        const map = mapRef.current;
-        if (!map || !streetLayerRef.current || !satelliteLayerRef.current || !labelsLayerRef.current) return;
+        if (booking.status !== BookingStatus.EnRoute && booking.status !== BookingStatus.InProgress) return;
 
-        if (status === BookingStatus.EnRoute) {
-            if (map.hasLayer(satelliteLayerRef.current)) map.removeLayer(satelliteLayerRef.current);
-            if (map.hasLayer(labelsLayerRef.current)) map.removeLayer(labelsLayerRef.current);
-            if (!map.hasLayer(streetLayerRef.current)) map.addLayer(streetLayerRef.current);
-        } else {
-            if (map.hasLayer(streetLayerRef.current)) map.removeLayer(streetLayerRef.current);
-            if (!map.hasLayer(satelliteLayerRef.current)) map.addLayer(satelliteLayerRef.current);
-            if (!map.hasLayer(labelsLayerRef.current)) map.addLayer(labelsLayerRef.current);
-        }
-    }, [status, isMapReady]);
-
-    useEffect(() => {
-        if (isTrackingActive && role === 'farmer') {
-             farmerLocationWatchId.current = navigator.geolocation.watchPosition(
-                (position) => setUserLocation(L.latLng(position.coords.latitude, position.coords.longitude)),
-                () => {}, { enableHighAccuracy: true }
-            );
-        }
-        return () => {
-            if (farmerLocationWatchId.current) {
-                navigator.geolocation.clearWatch(farmerLocationWatchId.current);
-            }
+        let simulationInterval: number | null = null;
+        const farmCenter = booking.mapArea ? [booking.mapArea[0].lng, booking.mapArea[0].lat] : LAKKAVARAM_COORDS;
+        
+        const fetchRoute = async () => {
+             try {
+                const response = await fetch(`https://router.project-osrm.org/route/v1/driving/${PROVIDER_START[0]},${PROVIDER_START[1]};${farmCenter[0]},${farmCenter[1]}?overview=full&geometries=geojson`);
+                const data = await response.json();
+                if (data.routes && data.routes.length > 0) {
+                    const routeCoords = data.routes[0].geometry.coordinates;
+                    if (map.current && map.current.getSource('route')) {
+                        map.current.getSource('route').setData({
+                            type: 'Feature', geometry: { type: 'LineString', coordinates: routeCoords }
+                        });
+                        const bounds = new maplibregl.LngLatBounds();
+                        routeCoords.forEach((c: any) => bounds.extend(c));
+                        map.current.fitBounds(bounds, { padding: {top: 50, bottom: 200, left: 50, right: 50} });
+                    }
+                    return routeCoords;
+                }
+             } catch (e) { console.warn("Route fetch failed", e); }
+             return null;
         };
-    }, [isTrackingActive, role]);
 
-    // Effect to update map layers and animations when booking data changes.
-    useEffect(() => {
-        if (!isMapReady) return;
+        const startAnimationLoop = () => {
+            const frame = () => {
+                const now = Date.now();
+                const st = markerState.current;
+                const duration = Math.max(500, st.next.ts - st.last.ts); 
+                const t = (now - st.last.ts) / duration;
+                const clampedT = Math.min(1, Math.max(0, t));
+                const lat = lerp(st.last.lat, st.next.lat, clampedT);
+                const lng = lerp(st.last.lng, st.next.lng, clampedT);
+                const bearing = lerp(st.last.bearing, st.next.bearing, clampedT);
 
-        const map = mapRef.current;
-        const featureGroup = featureGroupRef.current;
-        if (!map || !featureGroup) return;
-
-        if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
-        featureGroup.clearLayers();
-        droneMarkerRef.current = null;
-        remainingPathRef.current = null;
-        traveledPathRef.current = null;
-        bearingRef.current = 0;
-        setIsSprayAnimationComplete(false);
-        
-        setIsSpraying(false);
-        setProgress(0);
-        setBattery(100);
-        
-        let farmCenter: LatLng;
-        const isSprayingInProgress = status === BookingStatus.InProgress;
-
-        if (mapArea && mapArea.length >= 3) {
-            const farmLatLngs: LatLngTuple[] = mapArea.map(p => [p.lat, p.lng]);
-            const polygonColor = isSprayingInProgress ? '#f59e0b' : '#10b981';
-            const farmPolygon = L.polygon(farmLatLngs, { color: polygonColor, weight: 2, fillOpacity: 0.2, fillColor: polygonColor });
-            featureGroup.addLayer(farmPolygon);
-            farmCenter = farmPolygon.getBounds().getCenter();
-        } else {
-            farmCenter = L.latLng(DEFAULT_FARM_LATLNG);
-        }
-        
-        const droneIconSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 18h.01"/><path d="M7 3h10v1.35c0 .99-.81 1.8-1.8 1.8H8.8c-.99 0-1.8-.81-1.8-1.8V3z"/><path d="M12 6V4"/><path d="m18.33 11.67-2.16-1.12"/><path d="M12 12v-2"/><path d="m5.67 11.67 2.16-1.12"/><path d="M12 12h.01"/><path d="M12 12v6"/><path d="M17 18h-1.8c-.99 0-1.8-.81-1.8-1.8V12"/><path d="M7 18h1.8c.99 0 1.8-.81 1.8-1.8V12"/></svg>';
-        
-        if (isTrackingActive) {
-            if (status === BookingStatus.EnRoute) {
-                const providerLatLng = L.latLng(PROVIDER_START_LATLNG);
-                
-                // Generate a realistic road path
-                const routePoints = generateSimulatedRoute(providerLatLng, farmCenter);
-
-                // Provider Base Marker
-                const providerBaseIcon = createIcon('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#14532d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>', [32, 32], 'bg-white border border-gray-200 rounded-full shadow-md p-1.5 text-gray-700');
-                featureGroup.addLayer(L.marker(providerLatLng, { icon: providerBaseIcon }).bindTooltip("Provider's Base", { permanent: true, direction: 'top', offset: [0, -15] }));
-                
-                // Destination Marker (Pulsing)
-                const destinationIcon = L.divIcon({
-                    html: `<div class="relative flex items-center justify-center"><div class="w-4 h-4 bg-green-500 rounded-full animate-ping absolute opacity-75"></div><div class="w-4 h-4 bg-green-600 rounded-full border-2 border-white shadow-sm relative"></div></div>`,
-                    className: 'bg-transparent',
-                    iconSize: [24, 24],
-                    iconAnchor: [12, 12]
-                });
-                featureGroup.addLayer(L.marker(farmCenter, { icon: destinationIcon }));
-
-                // Drone/Vehicle Icon
-                const droneEnrouteIcon = L.divIcon({
-                    html: `<div class="drone-wrapper-for-rotation transition-transform duration-100 ease-linear"><div class="relative p-1.5 bg-white rounded-full shadow-lg border-2 border-blue-600 z-50 shadow-blue-500/20">${droneIconSvg}</div></div>`,
-                    className: 'bg-transparent',
-                    iconSize: [44, 44], iconAnchor: [22, 22],
-                });
-                droneMarkerRef.current = L.marker(providerLatLng, { icon: droneEnrouteIcon, zIndexOffset: 1000 });
-                featureGroup.addLayer(droneMarkerRef.current);
-                
-                // Swiggy-style Polylines:
-                // 1. Traveled Path (Gray, thinner)
-                traveledPathRef.current = L.polyline([], { color: '#94a3b8', weight: 4, opacity: 0.6, lineCap: 'round', lineJoin: 'round' }).addTo(featureGroup);
-                // 2. Remaining Path (Blue, thicker, solid) - Main navigation line
-                remainingPathRef.current = L.polyline(routePoints, { color: '#2563eb', weight: 6, opacity: 1, lineCap: 'round', lineJoin: 'round' }).addTo(featureGroup);
-                
-                const routeSegments = routePoints.map((p, i) => i > 0 ? { start: routePoints[i-1], end: p, distance: p.distanceTo(routePoints[i-1]) } : null).filter(Boolean) as {start: LatLng, end: LatLng, distance: number}[];
-                const totalRouteDistance = routeSegments.reduce((sum, s) => sum + s.distance, 0);
-
-                const initialState = latestAnimationState.current[booking.id];
-                let initialElapsed = 0;
-                if (initialState && initialState.status === status) {
-                    const timeSinceLastUpdate = Date.now() - initialState.lastUpdated;
-                    const totalSimTime = PREPARATION_DURATION_MS + SIMULATION_DURATION_MS;
-                    const restoredProgressTime = (initialState.progress / 100) * totalSimTime;
-                    initialElapsed = Math.min(restoredProgressTime + timeSinceLastUpdate, totalSimTime);
+                if (markerRef.current) {
+                    markerRef.current.setLngLat([lng, lat]);
+                    const el = markerRef.current.getElement();
+                    const child = el.firstElementChild;
+                    if(child) child.style.transform = `rotate(${bearing}deg)`;
                 }
 
-                const startTime = performance.now() - initialElapsed;
-
-                const animate = (currentTime: number) => {
-                    const elapsedTime = currentTime - startTime;
-                    
-                    if (elapsedTime < PREPARATION_DURATION_MS) {
-                        setEnroutePhase('preparing');
-                        const prepProgress = (elapsedTime / PREPARATION_DURATION_MS) * 100;
-                        setProgress(prepProgress / 2);
-                        setEta(Math.ceil((SIMULATION_DURATION_MS) / 1000 / 60));
-                        map.fitBounds(featureGroup.getBounds(), { padding: [50, 50]});
-                        
-                    } else if (elapsedTime < PREPARATION_DURATION_MS + SIMULATION_DURATION_MS) {
-                        setEnroutePhase('traveling');
-                        const travelElapsedTime = elapsedTime - PREPARATION_DURATION_MS;
-                        const progressRatio = Math.min(travelElapsedTime / SIMULATION_DURATION_MS, 1);
-                        setProgress(50 + (progressRatio * 50));
-
-                        const distanceTravelled = totalRouteDistance * progressRatio;
-                        let cumulativeDistance = 0, currentLatLng = providerLatLng;
-                        let segmentIndex = 0;
-
-                        for (let i = 0; i < routeSegments.length; i++) {
-                            const segment = routeSegments[i];
-                            if (cumulativeDistance + segment.distance >= distanceTravelled) {
-                                const segmentProgress = (distanceTravelled - cumulativeDistance) / segment.distance;
-                                currentLatLng = L.latLng(segment.start.lat + (segment.end.lat - segment.start.lat) * segmentProgress, segment.start.lng + (segment.end.lng - segment.start.lng) * segmentProgress);
-                                segmentIndex = i;
-                                
-                                if (segment.distance > 0.1) {
-                                    bearingRef.current = calculateBearing(segment.start, segment.end);
-                                }
-                                break;
-                            }
-                            cumulativeDistance += segment.distance;
-                        }
-
-                        droneMarkerRef.current?.setLatLng(currentLatLng);
-                        
-                        // Update Paths dynamically
-                        if (remainingPathRef.current && traveledPathRef.current) {
-                            const remainingPoints = [currentLatLng, ...routePoints.slice(segmentIndex + 1)];
-                            remainingPathRef.current.setLatLngs(remainingPoints);
-                            
-                            const traveledPoints = [...routePoints.slice(0, segmentIndex + 1), currentLatLng];
-                            traveledPathRef.current.setLatLngs(traveledPoints);
-                        }
-
-                        // Camera Logic: Zoom in and follow closer during travel
-                        map.setView(currentLatLng, 16, { animate: true, duration: 0.5 });
-                        
-                        const iconEl = droneMarkerRef.current?.getElement();
-                        if (iconEl) {
-                            const rotationWrapper = iconEl.querySelector('.drone-wrapper-for-rotation') as HTMLElement;
-                            if (rotationWrapper) {
-                                rotationWrapper.style.transform = `rotate(${bearingRef.current}deg)`;
-                            }
-                        }
-
-                        const targetLocation = userLocationRef.current || farmCenter;
-                        const distanceToTarget = currentLatLng.distanceTo(targetLocation);
-                        setDistance(distanceToTarget / 1000);
-                        
-                        const averageSpeedMetersPerMs = totalRouteDistance / SIMULATION_DURATION_MS;
-                        const etaMs = averageSpeedMetersPerMs > 0 ? distanceToTarget / averageSpeedMetersPerMs : 0;
-                        setEta(Math.ceil(etaMs / 1000 / 60));
-                        setBattery(100 - (progressRatio * 10));
-
-                    } else {
-                        setEnroutePhase('arrived');
-                        setProgress(100); setEta(0); setDistance(0);
-                        droneMarkerRef.current?.setLatLng(farmCenter);
-                        remainingPathRef.current?.setLatLngs([]);
-                        traveledPathRef.current?.setLatLngs(routePoints);
-                        map.setView(farmCenter, 17, { animate: true });
-                    }
-
-                    const totalProgress = (elapsedTime / (PREPARATION_DURATION_MS + SIMULATION_DURATION_MS)) * 100;
-                    if (currentTime - animationStateRef.current.lastUpdateTime > 1000) {
-                        updateAnimationState(booking.id, { progress: Math.min(totalProgress, 100), lastUpdated: Date.now(), status: booking.status });
-                        animationStateRef.current.lastUpdateTime = currentTime;
-                    }
-                    if (totalProgress < 100) {
-                        animationFrameId.current = requestAnimationFrame(animate);
-                    } else {
-                        setEnroutePhase('arrived');
-                        updateAnimationState(booking.id, { progress: 100, lastUpdated: Date.now(), status: booking.status });
-                    }
-                };
-                
-                animationFrameId.current = requestAnimationFrame(animate);
-
-            } else if (isSprayingInProgress && mapArea && mapArea.length >= 3) {
-                setIsSpraying(true);
-                
-                const bounds = L.latLngBounds(mapArea.map(p => [p.lat, p.lng]));
-                const ne = bounds.getNorthEast();
-                const sw = bounds.getSouthWest();
-
-                const boundaryPath = mapArea.map(p => L.latLng(p.lat, p.lng));
-                boundaryPath.push(boundaryPath[0]);
-
-                const serpentineGridPath: LatLng[] = [];
-
-                const heightInMeters = bounds.getNorthWest().distanceTo(bounds.getSouthWest());
-                const widthInMeters = bounds.getSouthWest().distanceTo(bounds.getSouthEast());
-
-                const sprayWidthSpec = provider.droneSpecs['Spray Width'] || '7';
-                let sprayWidthInMeters = parseFloat(sprayWidthSpec.split('-')[0]);
-                if (isNaN(sprayWidthInMeters) || sprayWidthInMeters <= 0) sprayWidthInMeters = 7;
-                
-                if (widthInMeters > heightInMeters) { // Vertical scan lines
-                    const numLines = Math.max(2, Math.ceil(widthInMeters / sprayWidthInMeters));
-                    const lngStep = (ne.lng - sw.lng) / (numLines - 1);
-                    for (let i = 0; i < numLines; i++) {
-                        const currentLng = sw.lng + lngStep * i;
-                        const intersections = [];
-                        for (let j = 0; j < mapArea.length; j++) {
-                            const p1 = mapArea[j]; const p2 = mapArea[(j + 1) % mapArea.length];
-                            if ((p1.lng <= currentLng && p2.lng > currentLng) || (p2.lng <= currentLng && p1.lng > currentLng)) {
-                                const lat = p1.lat + (currentLng - p1.lng) * (p2.lat - p1.lat) / (p2.lng - p1.lng);
-                                intersections.push(lat);
-                            }
-                        }
-                        if (intersections.length >= 2) {
-                            intersections.sort((a, b) => a - b);
-                            const minLat = intersections[0]; const maxLat = intersections[intersections.length - 1];
-                            if (i % 2 === 0) { serpentineGridPath.push(L.latLng(minLat, currentLng), L.latLng(maxLat, currentLng)); } 
-                            else { serpentineGridPath.push(L.latLng(maxLat, currentLng), L.latLng(minLat, currentLng)); }
-                        }
-                    }
-                } else { // Horizontal scan lines
-                    const numLines = Math.max(2, Math.ceil(heightInMeters / sprayWidthInMeters));
-                    const latStep = (ne.lat - sw.lat) / (numLines - 1);
-                    for (let i = 0; i < numLines; i++) {
-                        const currentLat = sw.lat + latStep * i;
-                        const intersections = [];
-                        for (let j = 0; j < mapArea.length; j++) {
-                            const p1 = mapArea[j]; const p2 = mapArea[(j + 1) % mapArea.length];
-                            if ((p1.lat <= currentLat && p2.lat > currentLat) || (p2.lat <= currentLat && p1.lat > currentLat)) {
-                                const lng = p1.lng + (currentLat - p1.lat) * (p2.lng - p1.lng) / (p2.lat - p1.lat);
-                                intersections.push(lng);
-                            }
-                        }
-                        if (intersections.length >= 2) {
-                            intersections.sort((a, b) => a - b);
-                            const minLng = intersections[0]; const maxLng = intersections[intersections.length - 1];
-                            if (i % 2 === 0) { serpentineGridPath.push(L.latLng(currentLat, minLng), L.latLng(currentLat, maxLng)); } 
-                            else { serpentineGridPath.push(L.latLng(currentLat, maxLng), L.latLng(currentLat, minLng)); }
-                        }
-                    }
+                if (map.current && clampedT < 1 && booking.status === BookingStatus.EnRoute) {
+                     map.current.easeTo({ center: [lng, lat], duration: 0, zoom: 16, pitch: 45 }); 
                 }
-                
-                const gridPath: LatLng[] = [...boundaryPath, ...serpentineGridPath];
-                const pathSegments = gridPath.map((p, i) => i > 0 ? { start: gridPath[i - 1], end: p, length: p.distanceTo(gridPath[i - 1]) } : null).filter(Boolean) as { start: LatLng, end: LatLng, length: number }[];
-                const totalDistance = pathSegments.reduce((sum, s) => sum + s.length, 0);
-                if(totalDistance === 0) return;
 
-                L.polyline(gridPath, { color: 'rgba(255, 255, 255, 0.4)', weight: 3, dashArray: '4, 8' }).addTo(featureGroup);
-                
-                const particles = [
-                    { anim: 'animate-sprinkle-left', delay: '0s', left: '40%' },
-                    { anim: 'animate-sprinkle-center', delay: '0.15s', left: '50%' },
-                    { anim: 'animate-sprinkle-right', delay: '0.3s', left: '60%' },
-                    { anim: 'animate-sprinkle-left', delay: '0.45s', left: '45%' },
-                    { anim: 'animate-sprinkle-right', delay: '0.6s', left: '55%' },
-                ];
-                const sprinkleEffect = `<div class="absolute -bottom-4 inset-x-0 h-10 pointer-events-none">${
-                    particles.map(p => 
-                        `<div class="absolute w-1 h-1 bg-lime-200/80 rounded-full ${p.anim}" style="left: ${p.left}; top: 50%; transform: translateX(-50%); animation-delay: ${p.delay};"></div>`
-                    ).join('')
-                }</div>`;
-
-                const droneSprayingIcon = L.divIcon({
-                    html: `<div class="drone-wrapper-for-rotation"><div class="relative p-1 bg-white rounded-full shadow-md">${droneIconSvg}${sprinkleEffect}</div></div>`,
-                    className: 'bg-transparent',
-                    iconSize: [44, 44], iconAnchor: [22, 22],
-                });
-
-                const totalDuration = totalDistance * SPRAYING_SPEED_MS_PER_METER;
-                droneMarkerRef.current = L.marker(gridPath[0], { icon: droneSprayingIcon, zIndexOffset: 1000 });
-                featureGroup.addLayer(droneMarkerRef.current);
-                const sprayPathRef = L.polyline([], { color: '#a3e635', weight: 6, opacity: 0.6 }).addTo(featureGroup);
-
-                const initialState = latestAnimationState.current[booking.id];
-                let initialElapsed = 0;
-                if (initialState && initialState.status === status) {
-                    const timeSinceLastUpdate = Date.now() - initialState.lastUpdated;
-                     if (initialState.progress < 100) { initialElapsed = Math.min(((initialState.progress / 100) * totalDuration) + timeSinceLastUpdate, totalDuration); } 
-                     else { initialElapsed = totalDuration; }
+                if (clampedT < 1) {
+                    st.animId = requestAnimationFrame(frame);
+                } else {
+                    st.animId = requestAnimationFrame(frame); 
                 }
-                const startTime = performance.now() - initialElapsed;
-                
-                const animateSpray = (currentTime: number) => {
-                    const elapsedTime = currentTime - startTime;
-                    const progressRatio = Math.min(elapsedTime / totalDuration, 1);
-                    
-                    setProgress(progressRatio * 100);
-                    setBattery(90 - (progressRatio * 50));
-                    setEta(Math.ceil((totalDuration - elapsedTime) / 1000 / 60));
-
-                    const distanceCovered = totalDistance * progressRatio;
-                    let cumulativeDistance = 0, currentLatLng = gridPath[0], currentSegment: typeof pathSegments[0] | null = null;
-                    const pathPoints: LatLng[] = [gridPath[0]];
-                    for (const segment of pathSegments) {
-                        if (cumulativeDistance + segment.length >= distanceCovered) {
-                            const segmentProgress = (distanceCovered - cumulativeDistance) / segment.length;
-                            currentLatLng = L.latLng(segment.start.lat + (segment.end.lat - segment.start.lat) * segmentProgress, segment.start.lng + (segment.end.lng - segment.start.lng) * segmentProgress);
-                            pathPoints.push(currentLatLng);
-                            currentSegment = segment;
-                            break;
-                        }
-                        cumulativeDistance += segment.length;
-                        pathPoints.push(segment.end);
-                    }
-                    droneMarkerRef.current?.setLatLng(currentLatLng);
-                    map.panTo(currentLatLng, { animate: false }); 
-                    
-                    if (currentSegment && currentSegment.length > 0.1) {
-                        bearingRef.current = calculateBearing(currentSegment.start, currentSegment.end);
-                    }
-                    const iconEl = droneMarkerRef.current?.getElement();
-                    if (iconEl) {
-                        const rotationWrapper = iconEl.querySelector('.drone-wrapper-for-rotation') as HTMLElement;
-                        if (rotationWrapper) {
-                            if (rotationWrapper.style.transition !== 'transform 0.3s ease-out') {
-                                rotationWrapper.style.transition = 'transform 0.3s ease-out';
-                            }
-                            rotationWrapper.style.transform = `rotate(${bearingRef.current}deg)`;
-                        }
-                    }
-
-                    sprayPathRef.setLatLngs(pathPoints);
-
-                    if (currentTime - animationStateRef.current.lastUpdateTime > 1000) {
-                        updateAnimationState(booking.id, { progress: progressRatio * 100, lastUpdated: Date.now(), status: booking.status });
-                        animationStateRef.current.lastUpdateTime = currentTime;
-                    }
-                    if (progressRatio < 1) {
-                        animationFrameId.current = requestAnimationFrame(animateSpray);
-                    } else {
-                        setIsSprayAnimationComplete(true);
-                        updateAnimationState(booking.id, { progress: 100, lastUpdated: Date.now(), status: booking.status });
-                    }
-                };
-                animationFrameId.current = requestAnimationFrame(animateSpray);
-            }
-        } else {
-            const bounds = featureGroup.getBounds();
-            if (bounds.isValid()) {
-                map.fitBounds(bounds, { padding: [70, 70], maxZoom: 18 });
-            }
-        }
-        
-        return () => {
-            if (animationFrameId.current) {
-                cancelAnimationFrame(animationFrameId.current);
-                animationFrameId.current = null;
-            }
+            };
+            cancelAnimationFrame(markerState.current.animId);
+            markerState.current.animId = requestAnimationFrame(frame);
         };
-    }, [isMapReady, booking.id, status, memoizedMapArea, role, t, updateAnimationState, memoizedDroneSpecs]);
+
+        const connectWebSocket = () => {
+            ws.current = new WebSocket(WS_URL);
+            ws.current.onopen = () => {
+                setConnectionStatus('connected');
+                ws.current?.send(JSON.stringify({ type: 'auth', token: AUTH_TOKEN }));
+                fetchRoute();
+            };
+            ws.current.onmessage = (event) => {
+                try {
+                    const msg = JSON.parse(event.data);
+                    if (msg.type === 'update') {
+                         const { lat, lng, bearing } = msg.payload;
+                         const st = markerState.current;
+                         st.last = { ...st.next, ts: Date.now() }; 
+                         st.next = { lat, lng, bearing, ts: Date.now() + 1000 }; 
+                         startAnimationLoop();
+                         setEnroutePhase('traveling');
+                         setBattery(prev => Math.max(10, prev - 0.05));
+                         const dist = Math.sqrt(Math.pow(lat - farmCenter[1], 2) + Math.pow(lng - farmCenter[0], 2)) * 111; 
+                         setEta(Math.ceil(dist * 2)); 
+                         if (dist < 0.1) setEnroutePhase('arrived');
+                    }
+                } catch (e) {}
+            };
+            ws.current.onerror = () => {
+                setConnectionStatus('simulation');
+                startSimulation(); 
+            };
+        };
+
+        const startSimulation = async () => {
+            const routeCoords = await fetchRoute();
+            if (!routeCoords) return;
+            setEnroutePhase('preparing');
+            setTimeout(() => setEnroutePhase('traveling'), 2000);
+            let i = 0;
+            simulationInterval = window.setInterval(() => {
+                if (i >= routeCoords.length - 1) {
+                    setEnroutePhase('arrived');
+                    if (simulationInterval) clearInterval(simulationInterval);
+                    return;
+                }
+                const p1 = routeCoords[i];
+                const p2 = routeCoords[i+1];
+                
+                // Calculate bearing between p1 and p2
+                const startLat = p1[1], startLng = p1[0];
+                const destLat = p2[1], destLng = p2[0];
+                const y = Math.sin((destLng - startLng) * Math.PI / 180) * Math.cos(destLat * Math.PI / 180);
+                const x = Math.cos(startLat * Math.PI / 180) * Math.sin(destLat * Math.PI / 180) - Math.sin(startLat * Math.PI / 180) * Math.cos(destLat * Math.PI / 180) * Math.cos((destLng - startLng) * Math.PI / 180);
+                const bearing = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+
+                const st = markerState.current;
+                st.last = { ...st.next, ts: Date.now() };
+                st.next = { lat: p2[1], lng: p2[0], bearing: bearing, ts: Date.now() + 1000 };
+                startAnimationLoop();
+                const progressPercent = (i / routeCoords.length) * 100;
+                setBattery(100 - (progressPercent * 0.2));
+                const dist = Math.sqrt(Math.pow(p2[1] - farmCenter[1], 2) + Math.pow(p2[0] - farmCenter[0], 2)) * 111; 
+                setEta(Math.ceil(dist * 2));
+                i++;
+            }, 1000); 
+        };
+
+        connectWebSocket();
+        return () => {
+            if (ws.current) ws.current.close();
+            if (simulationInterval) clearInterval(simulationInterval);
+            cancelAnimationFrame(markerState.current.animId);
+        };
+    }, [booking.status]); 
 
     const renderInfoPanel = () => {
-        if (isSpraying && isSprayAnimationComplete) {
+        if (booking.status === BookingStatus.Completed) {
             return (
-                 <div className="mt-4 p-4 bg-surface rounded-lg border text-center">
-                    <div className="w-16 h-16 bg-green-100 rounded-full flex items-center justify-center mx-auto">
-                        <CheckIcon className="w-10 h-10 text-green-600" />
-                    </div>
+                <div className="mt-4 p-4 bg-surface rounded-lg border text-center">
+                    <div className="w-16 h-16 bg-green-100 rounded-full flex items-center justify-center mx-auto"><CheckIcon className="w-10 h-10 text-green-600" /></div>
                     <p className="font-bold text-xl text-textPrimary mt-3">{t('sprayingComplete')}</p>
-                    <div className="flex items-center justify-center space-x-2 mt-2 text-gray-500 animate-pulse">
-                       <ClockIcon className="w-5 h-5"/>
-                       <span>{t('waitingForConfirmation')}</span>
-                    </div>
                 </div>
-            )
+            );
         }
-        if (isSpraying) {
-             return (
-                 <div className="mt-4 p-2 sm:p-4 bg-surface rounded-lg border">
-                    <div className="flex justify-between items-baseline mb-1">
-                        <p className="font-bold text-lg text-textPrimary">{t('sprayingInProgress')}</p>
-                        <p className="font-semibold text-primary tabular-nums">{Math.round(progress)}% {t('Completed')}</p>
-                    </div>
-                    <div className="w-full bg-gray-200 rounded-full h-3 mb-4">
-                        <div 
-                            className="bg-primary h-3 rounded-full" 
-                            style={{ width: `${progress}%`, transition: 'width 300ms linear' }}>
-                        </div>
-                    </div>
-                     <div className="grid grid-cols-3 divide-x divide-gray-200 text-center border-t pt-2 sm:pt-4">
-                        <div className="flex justify-center items-center px-1 sm:px-2">
-                            <BatteryDisplay percentage={battery} />
-                        </div>
-                        <div className="flex justify-center items-center space-x-1 sm:space-x-2 px-1 sm:px-2">
-                            <RouteIcon className="w-5 h-5 text-primary" />
-                            <div>
-                                <p className="text-xs text-gray-600 uppercase font-semibold">Speed</p>
-                                <p className="text-md font-bold text-textPrimary">5.5 m/s</p>
-                            </div>
-                        </div>
-                        <div className="flex justify-center items-center space-x-1 sm:space-x-2 px-1 sm:px-2">
-                            <ClockIcon className="w-5 h-5 text-primary" />
-                            <div>
-                                <p className="text-xs text-gray-600 uppercase font-semibold">Time Left</p>
-                                <p className="text-md font-bold text-textPrimary">{eta} {t('min')}</p>
-                            </div>
+        return (
+             <div className="mt-4 p-2 sm:p-4 bg-surface rounded-lg border shadow-sm">
+                 <div className="flex justify-between items-center mb-3">
+                    <div>
+                        <p className="font-bold text-lg text-textPrimary">{booking.status === BookingStatus.EnRoute ? "Drone En-Route" : "Spraying Job"}</p>
+                        <div className="flex items-center mt-1">
+                            {connectionStatus === 'connected' ? (
+                                <span className="flex items-center text-xs text-green-600 font-medium bg-green-50 px-2 py-0.5 rounded-full"><span className="w-1.5 h-1.5 bg-green-500 rounded-full mr-1.5 animate-pulse"></span>Live GPS</span>
+                            ) : (
+                                <span className="flex items-center text-xs text-amber-600 font-medium bg-amber-50 px-2 py-0.5 rounded-full"><span className="w-1.5 h-1.5 bg-amber-500 rounded-full mr-1.5"></span>Simulation</span>
+                            )}
                         </div>
                     </div>
-                </div>
-            )
-        }
-        if (isEnroute) {
-            return (
-                <div className="mt-4 p-4 bg-surface rounded-lg border">
-                    <EnrouteTimeline phase={enroutePhase} eta={eta} />
-                </div>
-            )
-        }
-        return null;
-    }
+                    <div className="text-right"><p className="font-mono font-bold text-primary text-xl">{eta} <span className="text-sm font-normal text-gray-500">min</span></p></div>
+                 </div>
+                 <div className="grid grid-cols-3 gap-2 border-t pt-3">
+                     <div className="text-center p-2 bg-gray-50 rounded-lg border border-gray-100">
+                         <BatteryIcon className={`w-6 h-6 mx-auto mb-1 ${battery < 20 ? 'text-red-500' : 'text-green-600'}`}/>
+                         <p className="text-sm font-bold text-gray-800">{Math.round(battery)}%</p>
+                     </div>
+                     <div className="text-center p-2 bg-gray-50 rounded-lg border border-gray-100">
+                         <RouteIcon className="w-6 h-6 mx-auto mb-1 text-blue-500"/>
+                         <p className="text-sm font-bold text-gray-800">6.5 m/s</p>
+                     </div>
+                     <div className="text-center p-2 bg-gray-50 rounded-lg border border-gray-100">
+                         <ClockIcon className="w-6 h-6 mx-auto mb-1 text-amber-500"/>
+                         <p className="text-sm font-bold text-gray-800">{new Date().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}</p>
+                     </div>
+                 </div>
+                 {booking.status === BookingStatus.EnRoute && <div className="mt-4 pt-2 border-t border-gray-100"><EnrouteTimeline phase={enroutePhase} eta={eta} /></div>}
+            </div>
+        );
+    };
 
     return (
         <div>
-            <h4 className="text-md font-semibold text-textPrimary mb-2">
-                {isTrackingActive ? t('liveTracking') : t('selectedFarmArea')}
-            </h4>
-            <div className="h-64 sm:h-80 rounded-lg overflow-hidden relative z-0 border border-slate-200 shadow-inner" ref={mapContainerRef}></div>
-            <div className="transition-all duration-500">
-                {renderInfoPanel()}
+            <div className="flex justify-between items-center mb-2">
+                 <h4 className="text-md font-semibold text-textPrimary flex items-center">
+                    <span className="relative flex h-3 w-3 mr-2"><span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75"></span><span className="relative inline-flex rounded-full h-3 w-3 bg-red-500"></span></span>
+                    {t('liveTracking')}
+                </h4>
+                <span className="text-[10px] text-gray-400 border px-1.5 py-0.5 rounded">MapLibre GL</span>
             </div>
+            <div className="relative h-72 w-full rounded-xl overflow-hidden border border-slate-200 shadow-sm bg-slate-100"><div ref={mapContainer} className="absolute inset-0" /></div>
+            {renderInfoPanel()}
         </div>
     );
 };
